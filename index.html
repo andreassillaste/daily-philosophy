@@ -79,7 +79,35 @@ button:disabled { opacity: .35; cursor: default; }
 
 .fade { animation: in .7s ease both; }
 @keyframes in { from { opacity: .15; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .fade { animation: none; } }
+
+/* Reflection: a quiet conversation under the quote, opened on request */
+.opener { display: flex; justify-content: center; margin: -12px 0 24px; }
+button[aria-expanded="true"] { color: var(--accent-ink); border-color: var(--accent); }
+.reflect { display: flex; flex-direction: column; gap: 16px; padding-bottom: 28px; }
+.ask { margin: 0; text-align: center; font-family: var(--serif); font-style: italic; font-size: 1.1rem; color: var(--soft); }
+.thread { display: flex; flex-direction: column; gap: 16px; }
+.thread p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mine { font-size: .95rem; color: var(--ink); border-left: 1px solid var(--accent); padding-left: 14px; }
+.theirs { font-family: var(--serif); font-size: 1.2rem; line-height: 1.45; color: var(--accent-ink); }
+.thinking { justify-content: center; padding: 6px 0; }
+.thinking i { animation: pulse 1.2s ease-in-out infinite; }
+.thinking i:nth-child(2) { animation-delay: .2s; }
+.thinking i:nth-child(3) { animation-delay: .4s; }
+@keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+textarea {
+  display: block; width: 100%; min-height: 88px; resize: vertical;
+  font: 400 16px/1.55 var(--sans); color: var(--ink); background: transparent;
+  border: 1px solid var(--hair); border-radius: 16px; padding: 12px 14px;
+  transition: border-color .2s;
+}
+textarea:focus { outline: none; border-color: var(--accent); }
+textarea::placeholder { color: var(--soft); opacity: .8; }
+.rrow { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
+.rnote { font-size: .74rem; color: var(--soft); }
+.rnote.err { color: var(--accent-ink); }
+.rest { text-align: center; font-size: .74rem; letter-spacing: .06em; color: var(--soft); margin: 0; }
+
+@media (prefers-reduced-motion: reduce) { .fade, .thinking i { animation: none; } }
 </style>
 </head>
 <body>
@@ -100,6 +128,16 @@ button:disabled { opacity: .35; cursor: default; }
     </div>
   </main>
 
+  <div class="opener"><button id="reflectBtn" type="button" aria-expanded="false" aria-controls="reflect" hidden>reflect on this</button></div>
+  <section class="reflect" id="reflect" aria-label="Your reflection" hidden>
+    <p class="ask">where does this meet your life right now?</p>
+    <div class="thread" id="thread" aria-live="polite"></div>
+    <form id="rform">
+      <textarea id="rtext" maxlength="800" placeholder="write a few lines…" aria-label="Your reflection"></textarea>
+      <div class="rrow"><span class="rnote" id="rnote"></span><button id="rsend" type="submit">send</button></div>
+    </form>
+  </section>
+
   <nav aria-label="Browse days">
     <button id="prev" class="round" type="button" aria-label="Previous day">&#8249;</button>
     <button id="today" type="button">today</button>
@@ -110,6 +148,11 @@ button:disabled { opacity: .35; cursor: default; }
 </div>
 
 <script>
+// Paste your Cloudflare Worker's address between the quotes to turn on
+// reflections, e.g. "https://daily-philosophy.yourname.workers.dev".
+// Left empty, the app works exactly as before. See README for setup.
+const REFLECT_URL = "";
+
 // [text, author, born, died, work, citation]  (negative years = BCE)
 const Q = [
   ["The unexamined life is not worth living.", "Socrates", -470, -399, "Plato, Apology", "38a"],
@@ -222,12 +265,14 @@ function render(animate) {
   $("today").disabled = isToday;
   $("status").textContent = "";
   if (animate) { const c = $("card"); c.classList.remove("fade"); void c.offsetWidth; c.classList.add("fade"); }
+  renderReflect();
 }
 
 $("prev").onclick = () => { if (view > START) { view--; render(true); } };
 $("next").onclick = () => { if (view < todayNum()) { view++; render(true); } };
 $("today").onclick = () => { view = todayNum(); render(true); };
 document.addEventListener("keydown", e => {
+  if (e.target.closest("textarea, input")) return; // arrows move the cursor while typing
   if (e.key === "ArrowLeft") $("prev").click();
   if (e.key === "ArrowRight") $("next").click();
 });
@@ -252,6 +297,81 @@ function selectQuote() {
   const s = getSelection(); s.removeAllRanges(); s.addRange(r);
   $("status").textContent = "selected, now copy it";
 }
+
+// ---- Reflection ----------------------------------------------------------
+// Each day's conversation is saved on this phone only (localStorage), so
+// you can scroll back to what you wrote. Nothing is stored on the server.
+const READER_TURNS = 2;            // your reflection, then one reply to Claude
+const rKey = n => `dp.reflect.${n}`;
+const loadR = n => { try { return JSON.parse(localStorage.getItem(rKey(n))) || { turns: [], final: false }; } catch { return { turns: [], final: false }; } };
+const saveR = (n, r) => { try { localStorage.setItem(rKey(n), JSON.stringify(r)); } catch {} };
+let rOpen = false, pending = null; // pending = day number with a request in flight
+
+function para(cls, text) { const p = document.createElement("p"); p.className = cls; p.textContent = text; return p; }
+
+function renderReflect() {
+  const btn = $("reflectBtn");
+  btn.hidden = !REFLECT_URL;
+  if (!REFLECT_URL) { $("reflect").hidden = true; return; }
+  const r = loadR(view);
+  btn.textContent = r.turns.length ? (rOpen ? "hide reflection" : "your reflection") : (rOpen ? "close" : "reflect on this");
+  btn.setAttribute("aria-expanded", String(rOpen));
+  $("reflect").hidden = !rOpen;
+  if (!rOpen) return;
+
+  const thread = $("thread");
+  thread.replaceChildren(...r.turns.map(t => para(t.role === "user" ? "mine" : "theirs", t.text)));
+  const waiting = pending === view;
+  if (waiting) {
+    const d = document.createElement("div"); d.className = "dots thinking"; d.setAttribute("aria-label", "thinking");
+    d.innerHTML = "<i></i><i></i><i></i>"; thread.append(d);
+  }
+  const done = r.final || r.turns.filter(t => t.role === "user").length >= READER_TURNS;
+  if (done && !waiting) thread.append(para("rest", view === todayNum() ? "until tomorrow" : "this day is complete"));
+  $("rform").hidden = done || waiting;
+  $("rtext").placeholder = r.turns.length ? "answer, if you like…" : "write a few lines…";
+}
+
+$("reflectBtn").onclick = () => {
+  rOpen = !rOpen; renderReflect();
+  if (rOpen) { $("reflect").scrollIntoView({ behavior: "smooth", block: "nearest" }); if (!$("rform").hidden) $("rtext").focus({ preventScroll: true }); }
+};
+
+function note(text, isErr) { const n = $("rnote"); n.textContent = text; n.classList.toggle("err", !!isErr); }
+
+$("rtext").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("rform").requestSubmit(); });
+$("rtext").addEventListener("input", () => { const left = 800 - $("rtext").value.length; note(left < 100 ? `${left} characters left` : ""); });
+
+$("rform").addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = $("rtext").value.trim();
+  if (!text || pending !== null) return;
+  if (!navigator.onLine) { note("reflecting needs a connection", true); return; }
+  const day = view, [quote, author, , , work] = quoteFor(day);
+  const r = loadR(day);
+  r.turns.push({ role: "user", text });
+  saveR(day, r);
+  $("rtext").value = ""; note(""); pending = day; renderReflect();
+
+  try {
+    const res = await fetch(REFLECT_URL, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quote, author, work, turns: r.turns }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.text) throw new Error(data.error || "something went wrong, try again");
+    r.turns.push({ role: "assistant", text: data.text });
+    r.final = !!data.final;
+    saveR(day, r);
+  } catch (err) {
+    r.turns.pop(); saveR(day, r);           // take the message back so it can be resent
+    if (view === day) $("rtext").value = text;
+    note(err instanceof TypeError ? "couldn't reach the server, try again" : String(err.message).toLowerCase(), true);
+  } finally {
+    pending = null;
+    renderReflect();
+  }
+});
 
 render(false);
 // Roll over to the new quote at midnight if the page stays open.
